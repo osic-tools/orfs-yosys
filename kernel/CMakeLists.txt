@@ -15,6 +15,7 @@ foreach (library simlib simcells)
 endforeach()
 
 yosys_core(kernel
+	bitpattern.cc
 	bitpattern.h
 	calc.cc
 	cellaigs.cc
@@ -55,9 +56,11 @@ yosys_core(kernel
 	log_help.cc
 	log_help.h
 	macc.h
+	matcher.h
 	mem.cc
 	mem.h
 	modtools.h
+	newcelltypes.cc
 	newcelltypes.h
 	pattern.h
 	qcsat.cc

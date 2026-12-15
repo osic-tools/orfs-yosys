@@ -53,7 +53,7 @@ std::string ID::unescaped_str(IdString ref) {
 	return static_names[idx.raw()];
 }
 
-TwineSpec::TwineSpec(Leaf v) : data(std::move(v)) {}
+TwineSpec::TwineSpec(Root v) : data(std::move(v)) {}
 TwineSpec::TwineSpec(Suffix v) : data(std::move(v)) {}
 TwineSpec::TwineSpec(AutoSuffix v) : data(std::move(v)) {}
 
@@ -124,13 +124,6 @@ TwineNode &TwineNode::operator=(TwineNode &&other) noexcept
 	return *this;
 }
 
-std::string TwineSpec::content_str() const {
-	if (auto *leaf = std::get_if<Leaf>(&data))
-		return leaf->s;
-	auto &autosfx = std::get<AutoSuffix>(data);
-	return *autosfx.prefix + autosfx.tail;
-}
-
 static std::pair<std::string_view, bool> unescape_name(std::string_view name) {
 	if (!name.empty() && name[0] == '\\')
 		return {name.substr(1), true};
@@ -144,11 +137,13 @@ static void check_name(std::string_view name) {
 			log_error("Found control character or space (0x%02x) in string '%s' which is not allowed in RTLIL identifiers\n", ch, std::string(name));
 }
 
-TwinePool::TwinePool() : serial_(next_serial()) {}
+TwinePool::TwinePool() : serial_(next_serial()), autoidx_(1) {}
 TwinePool::TwinePool(const TwinePool& other)
-	: HashConsPool(other), auto_prefixes(other.auto_prefixes), serial_(next_serial()) {}
+	: HashConsPool(other), auto_prefixes(other.auto_prefixes), serial_(next_serial()),
+	  autoidx_(other.autoidx_) {}
 TwinePool::TwinePool(TwinePool&& other)
-	: HashConsPool(std::move(other)), auto_prefixes(std::move(other.auto_prefixes)), serial_(next_serial()) {}
+	: HashConsPool(std::move(other)), auto_prefixes(std::move(other.auto_prefixes)), serial_(next_serial()),
+	  autoidx_(other.autoidx_) {}
 
 TwinePool& TwinePool::operator=(const TwinePool& other) {
 	if (this == &other)
@@ -156,6 +151,7 @@ TwinePool& TwinePool::operator=(const TwinePool& other) {
 	HashConsPool::operator=(other);
 	auto_prefixes = other.auto_prefixes;
 	serial_ = next_serial();
+	autoidx_ = other.autoidx_;
 	return *this;
 }
 
@@ -165,8 +161,23 @@ TwinePool& TwinePool::operator=(TwinePool&& other) {
 	HashConsPool::operator=(std::move(other));
 	auto_prefixes = std::move(other.auto_prefixes);
 	serial_ = next_serial();
+	autoidx_ = other.autoidx_;
 	return *this;
 }
+
+void TwinePool::reset() {
+	*this = TwinePool();
+}
+
+int TwinePool::next_autoidx() {
+	return autoidx_++;
+}
+
+int TwinePool::autoidx() const { return autoidx_; }
+
+void TwinePool::ensure_autoidx(int v) { autoidx_ = std::max(autoidx_, v); }
+
+size_t TwinePool::serial() const { return serial_; }
 
 bool TwinePool::owns(IdString ref) const {
 	return ref.serial() == 0 || ref.serial() == serial_;
@@ -189,9 +200,14 @@ const TwineNode& TwinePool::operator[](IdString ref) const {
 }
 
 size_t TwinePool::gc(pool<IdString>& roots) {
-	for (auto &it : auto_prefixes)
-		roots.insert(it.second);
-	return HashConsPool::gc(roots);
+	size_t erased = HashConsPool::gc(roots);
+	std::vector<const std::string *> dead;
+	for (auto &[prefix, ref] : auto_prefixes)
+		if (!is_live(ref))
+			dead.push_back(prefix);
+	for (const std::string *prefix : dead)
+		auto_prefixes.erase(prefix);
+	return erased;
 }
 
 const TwineNode& TwinePool::static_node(size_t idx) { return StaticTwines::node(idx); }
@@ -219,8 +235,8 @@ void TwinePool::dump(IdString ref, std::ostream& os) const {
 	case TwineNode::Kind::Dead:
 		os << "Dead()";
 		break;
-	case TwineNode::Kind::Leaf:
-		os << "Leaf(\"" << twine.text() << "\")";
+	case TwineNode::Kind::Root:
+		os << "Root(\"" << twine.text() << "\")";
 		break;
 	case TwineNode::Kind::Suffix:
 		os << "Suffix(prefix: ";
@@ -244,7 +260,7 @@ void TwinePool::append_str(IdString ref, std::string& out) const {
 	case TwineNode::Kind::Suffix:
 		append_str(twine.prefix(), out);
 		[[fallthrough]];
-	case TwineNode::Kind::Leaf:
+	case TwineNode::Kind::Root:
 		out += twine.text();
 		break;
 	}
@@ -287,19 +303,18 @@ IdString TwinePool::find(std::string_view name) const {
 }
 
 IdString TwinePool::find(TwineSpec t) const {
-	if (std::holds_alternative<TwineSpec::AutoSuffix>(t.data))
-		return stamp(find_content(TwineNode::NO_PREFIX, t.content_str()));
-	if (auto *leaf = std::get_if<TwineSpec::Leaf>(&t.data))
-		return stamp(find_content(TwineNode::NO_PREFIX, leaf->s));
+	log_assert(!std::holds_alternative<TwineSpec::AutoSuffix>(t.data));
+	if (auto *root = std::get_if<TwineSpec::Root>(&t.data))
+		return stamp(find_content(TwineNode::NO_PREFIX, root->s));
 	const TwineSpec::Suffix &sfx = std::get<TwineSpec::Suffix>(t.data);
 	return stamp(find_content((uint32_t)sfx.prefix.untag().raw(), sfx.tail).tag(sfx.prefix.isPublic()));
 }
 
 IdString TwinePool::add(TwineSpec t) {
 	if (auto *ap = std::get_if<TwineSpec::AutoSuffix>(&t.data))
-		return add(auto_prefix(ap->prefix), ap->tail);
-	if (auto *leaf = std::get_if<TwineSpec::Leaf>(&t.data))
-		return stamp(intern(TwineNode::NO_PREFIX, leaf->s));
+		return add(auto_prefix(ap->prefix), ap->tail + std::to_string(next_autoidx()));
+	if (auto *root = std::get_if<TwineSpec::Root>(&t.data))
+		return stamp(intern(TwineNode::NO_PREFIX, root->s));
 	const TwineSpec::Suffix &sfx = std::get<TwineSpec::Suffix>(t.data);
 	return add(sfx.prefix, sfx.tail);
 }
@@ -325,7 +340,27 @@ IdString TwinePool::add(std::string_view s) {
 	return stamp(intern(TwineNode::NO_PREFIX, content).tag(is_public));
 }
 
+std::vector<IdString> TwinePoolIo::live_refs(const TwinePool &pool) {
+	return pool.live_refs();
+}
+
+bool TwinePoolIo::can_place(const TwinePool &pool, IdString at) {
+	return at.untag().raw() <= IdString::MAX_INDEX && !pool.is_live(at);
+}
+
+IdString TwinePoolIo::place(TwinePool &pool, IdString at, IdString prefix, std::string_view text) {
+	log_assert(!Multithreading::active());
+	uint32_t prefix_raw = prefix.empty() ? TwineNode::NO_PREFIX : (uint32_t)prefix.untag().raw();
+	pool.place_inner(at.untag(), TwineNode{prefix_raw, text, pool.content_hash(prefix_raw, text)});
+	return pool.stamp(at.untag());
+}
+
+void TwinePoolIo::finish_placement(TwinePool &pool) {
+	pool.rebuild_index();
+}
+
 IdString TwinePool::copy_from(const TwinePool& src, IdString ref) {
+	ensure_autoidx(src.autoidx());
 	IdString found = find_from(src, ref);
 	if (found != IdString::Null || ref == IdString::Null)
 		return found;
@@ -404,7 +439,7 @@ TwineSegments::TwineSegments(const TwinePool &pool, IdString ref)
 			push(t.text());
 			cur = t.prefix();
 			continue;
-		case TwineNode::Kind::Leaf:
+		case TwineNode::Kind::Root:
 			push(t.text());
 			break;
 		case TwineNode::Kind::Dead:
@@ -544,7 +579,7 @@ int TwinePool::compare_by_name(IdString a, IdString b) const
 	if (a.isPublic() == b.isPublic()) {
 		const TwineNode &ta = (*this)[a.untag()];
 		const TwineNode &tb = (*this)[b.untag()];
-		if (ta.is_leaf() && tb.is_leaf())
+		if (ta.is_root() && tb.is_root())
 			return ta.text().compare(tb.text());
 		if (ta.is_suffix() && tb.is_suffix() && ta.prefix() == tb.prefix())
 			return ta.text().compare(tb.text());

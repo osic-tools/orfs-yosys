@@ -22,10 +22,10 @@
 
 #include "kernel/yosys_common.h"
 
-#include <chrono>
 #include <time.h>
+#include <atomic>
+#include <mutex>
 
-#include <regex>
 #define YS_REGEX_COMPILE(param) std::regex(param, \
 				std::regex_constants::nosubs | \
 				std::regex_constants::optimize | \
@@ -116,7 +116,7 @@ struct LogMessage {
 	std::string prefix;
 	std::string format;
 	std::string message;
-	std::chrono::steady_clock::time_point timestamp;
+	int64_t timestamp_us;
 	LogSourceLocation src;
 
 	std::string cached_msg;
@@ -202,25 +202,18 @@ private:
 class LogManager
 {
 private:
-	struct LogExpectedItem
-	{
-		LogExpectedItem(const std::regex &pat, int expected) :
-				pattern(pat), expected_count(expected), current_count(0) {}
-		LogExpectedItem() : expected_count(0), current_count(0) {}
-
-		std::regex pattern;
-		int expected_count;
-		int current_count;
-	};
+	struct Patterns;
 
 public:
-	LogManager() = default;
+	LogManager();
+	~LogManager();
 
 	template<typename T, typename... Args>
 	T &add_sink(Args&&... args)
 	{
 		auto sink = std::make_unique<T>(std::forward<Args>(args)...);
 		T &ref = *sink;
+		std::lock_guard<std::recursive_mutex> lock(mutex);
 		sinks.push_back(std::move(sink));
 		return ref;
 	}
@@ -228,23 +221,26 @@ public:
 	template<typename F>
 	void for_each_sink(F &&func)
 	{
+		std::lock_guard<std::recursive_mutex> lock(mutex);
 		for (auto &sink : sinks)
 			func(*sink);
 	}
 
-	bool empty() { return sinks.empty(); }
-	void clear() { sinks.clear(); }
+	bool empty() { std::lock_guard<std::recursive_mutex> lock(mutex); return sinks.empty(); }
+	void clear() { std::lock_guard<std::recursive_mutex> lock(mutex); sinks.clear(); }
 	void clear_original();
-	void flush() { for (auto &sink : sinks) sink->flush(); }
+	void flush() { std::lock_guard<std::recursive_mutex> lock(mutex); for (auto &sink : sinks) sink->flush(); }
 
 	class Scoped
 	{
 	public:
 		explicit Scoped(LogManager &manager) :
-			manager(manager),
-			backup_sinks(std::move(manager.sinks)),
-			backup_verbose_level(manager.verbose_level)
+			manager(manager)
 		{
+			std::lock_guard<std::recursive_mutex> lock(manager.mutex);
+			backup_sinks = std::move(manager.sinks);
+			backup_verbose_level = manager.verbose_level;
+			manager.sinks.clear();
 			manager.sinks.reserve(backup_sinks.size());
 
 			for (const auto &sink : backup_sinks)
@@ -253,6 +249,7 @@ public:
 
 		~Scoped()
 		{
+			std::lock_guard<std::recursive_mutex> lock(manager.mutex);
 			manager.sinks.clear();
 			manager.sinks = std::move(backup_sinks);
 			manager.verbose_level = backup_verbose_level;
@@ -390,9 +387,9 @@ public:
 	void report_unexpected_error();
 
 	void add_experimental_ignore(std::string name) { experimental_ignored.insert(name); }
-	void add_warn(std::string pattern) { warn_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
-	void add_nowarn(std::string pattern) { nowarn_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
-	void add_werror(std::string pattern) { werror_regexes.push_back(YS_REGEX_COMPILE(pattern)); }
+	void add_warn(std::string pattern);
+	void add_nowarn(std::string pattern);
+	void add_werror(std::string pattern);
 	void add_expect(std::string type, std::string pattern, int count);
 
 	void set_verbose_level(int level) { verbose_level = level; }
@@ -408,7 +405,6 @@ public:
 	int get_errors_total() const { return errors_count; }
 	const std::set<std::string> &get_experimental() const { return experimental; }
 	const std::map<std::string, std::string> &get_deprecated() const { return deprecated; }
-	std::chrono::steady_clock::time_point get_initial_time() const;
 
 	void add_hdump(std::string name, std::string value) { hdump[name].insert(value); }
 
@@ -421,14 +417,16 @@ public:
 	void suppressed();
 	void add_experimental(const std::string &str);
 	void add_deprecated(const std::string &feature, const std::string &earliest_removal);
+	bool first_use(const std::string &key) { std::lock_guard<std::recursive_mutex> lock(mutex); return once.insert(key).second; }
 	void spacer();
 	void push();
 	void pop();
+	void log_lines(std::string_view text, LogSeverity severity = LogSeverity::Info);
 
 	void reset_stack();
 
 	void check_expected();
-	bool expects_error() { return (expect_error.size() + expect_prefix_error.size())>0; }
+	bool expects_error();
 #ifndef NDEBUG
 	bool is_debug(int n = 0) { if (force_debug) return true; debug_suppressed += n; return false; }
 #else
@@ -448,22 +446,21 @@ private:
 	int errors_count = 0;
 	int warnings_count = 0;
 	int warnings_count_noexpect = 0;
-	std::set<std::string> warnings, experimental, experimental_ignored;
+	std::set<std::string> warnings, experimental, experimental_ignored, once;
 	std::map<std::string, std::string> deprecated;
 
-	std::vector<std::regex> warn_regexes, nowarn_regexes, werror_regexes;
-	dict<std::string, LogExpectedItem> expect_log, expect_warning, expect_error;
-	dict<std::string, LogExpectedItem> expect_prefix_log, expect_prefix_warning, expect_prefix_error;
+	std::unique_ptr<Patterns> pat;
 	bool expect_no_warnings = false;
 	bool log_time = false;
 	bool cmd_error_throw = false;
 	std::map<std::string, std::set<std::string>> hdump;
 	bool hdump_all = false;
 
-	int debug_suppressed = 0;
-	int make_debug = 0;
-	int force_debug = 0;
+	std::atomic<int> debug_suppressed = 0;
+	std::atomic<int> make_debug = 0;
+	std::atomic<int> force_debug = 0;
 	std::unique_ptr<SHA1> hasher;
+	std::recursive_mutex mutex;
 };
 
 LogManager &logger();
@@ -483,6 +480,11 @@ template <typename... Args>
 inline void log(FmtString<TypeIdentity<Args>...> fmt, const Args &... args)
 {
 	logger().formatted_string(LogSeverity::Info, LogSourceLocation{}, {}, fmt.format_string(), fmt.format(args...));
+}
+
+inline void log_lines(std::string_view text, LogSeverity severity = LogSeverity::Info)
+{
+	logger().log_lines(text, severity);
 }
 
 template <typename... Args>
@@ -522,6 +524,13 @@ template <typename... Args>
 inline void log_warning_noprefix(FmtString<TypeIdentity<Args>...> fmt, const Args &... args)
 {
 	logger().formatted_warning(LogSourceLocation{}, {}, fmt.format_string(), fmt.format(args...));
+}
+
+template <typename... Args>
+inline void log_warning_once(const std::string &key, FmtString<TypeIdentity<Args>...> fmt, const Args &... args)
+{
+	if (logger().first_use(key))
+		log_warning(fmt, args...);
 }
 
 inline void log_experimental(const std::string &str)

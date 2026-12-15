@@ -959,6 +959,16 @@ static void select_stmt(RTLIL::Design *design, std::vector<RTLIL::Selection> &wo
 						sel.selected_members[mod->name].insert(cell->name);
 			}
 		} else
+		if (arg_memb.compare(0, 2, "y:") == 0) {
+			auto category_opt = StaticCellTypes::categories.lookup(arg_memb.substr(2));
+			if (!category_opt) {
+				log_cmd_error("Property \"%s\" is not a member of the set of valid properties", arg_memb.substr(2));
+			}
+			auto category = *category_opt;
+			for (auto cell : mod->cells())
+				if (category(cell->type))
+					sel.selected_members[mod->name].insert(cell->name);
+		} else
 		if (arg_memb.compare(0, 2, "p:") == 0) {
 			for (auto &it : mod->processes)
 				if (match_ids(design->twines().str(it.first), arg_memb.substr(2)))
@@ -1237,6 +1247,14 @@ struct SelectPass : public Pass {
 		log("\n");
 		log("    t:@<name>\n");
 		log("        all cells with a type matching a module in the saved selection <name>\n");
+		log("\n");
+		log("    y:<property>\n");
+		log("        all cells with a given type property, possible values are:\n");
+		log("        is_internal, is_evaluable, is_x_aware, is_x_output,\n");
+		log("        is_combinatorial, is_stateless, is_synthesizable, is_stdcell,\n");
+		log("        is_ff, is_mem, is_clocked, is_tristate, has_side_effect,\n");
+		log("        is_nondeterministic, is_formal, is_meta_info\n");
+		log("        (currently only internal cells can have type properties)\n");
 		log("\n");
 		log("    p:<pattern>\n");
 		log("        all processes with a name matching the given pattern\n");
@@ -1616,25 +1634,25 @@ struct SelectPass : public Pass {
 			if (assert_modcount >= 0 && assert_modcount != module_count)
 			{
 				log_error("Assertion failed: selection contains %d modules instead of the asserted %d:%s\n",
-						module_count, assert_modcount, sel_str.c_str());
+						module_count, assert_modcount, sel_str);
 			}
 			if (assert_count >= 0 && assert_count != total_count)
 			{
 				std::string desc = describe_selection_for_assert(design, sel);
 				log_error("Assertion failed: selection contains %d elements instead of the asserted %d:%s\n%s",
-						total_count, assert_count, sel_str.c_str(), desc.c_str());
+						total_count, assert_count, sel_str, desc);
 			}
 			if (assert_max >= 0 && assert_max < total_count)
 			{
 				std::string desc = describe_selection_for_assert(design, sel);
 				log_error("Assertion failed: selection contains %d elements, more than the maximum number %d:%s\n%s",
-						total_count, assert_max, sel_str.c_str(), desc.c_str());
+						total_count, assert_max, sel_str, desc);
 			}
 			if (assert_min >= 0 && assert_min > total_count)
 			{
 				std::string desc = describe_selection_for_assert(design, sel);
 				log_error("Assertion failed: selection contains %d elements, less than the minimum number %d:%s\n%s",
-						total_count, assert_min, sel_str.c_str(), desc.c_str());
+						total_count, assert_min, sel_str, desc);
 			}
 			design->pop_selection();
 			return;
@@ -1794,7 +1812,7 @@ static void log_matches(const char *title, Module *module, const T &list)
 			return twines.str(a) < twines.str(b);
 		});
 		for (auto ref : matches)
-			log("  %s\n", twines.unescaped_str(ref).c_str());
+			log("  %s\n", twines.unescaped_str(ref));
 	}
 }
 

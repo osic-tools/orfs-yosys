@@ -25,8 +25,8 @@ struct IdString;
 
 /**
  * A twine is a data structure designed to deduplicate prefixes.
- * The key idea is that a twine is a suffix node or a leaf node.
- * A leaf node holds a string,
+ * The key idea is that a twine is a suffix node or a root node.
+ * A root node holds a string,
  * while a suffix node appends a string to a twine.
  *
  * Twines are used here to implement IdString, the Yosys interned
@@ -235,20 +235,17 @@ struct TwineSpec {
 		auto operator<=>(const AutoSuffix&) const = default;
 	};
 
-	// "leaf", regular deduplicated string
-	struct Leaf {
+	// "root", regular deduplicated string
+	struct Root {
 		std::string s;
-		auto operator<=>(const Leaf&) const = default;
+		auto operator<=>(const Root&) const = default;
 	};
 
-	std::variant<Leaf, Suffix, AutoSuffix> data;
+	std::variant<Root, Suffix, AutoSuffix> data;
 
-	TwineSpec(Leaf v);
+	TwineSpec(Root v);
 	TwineSpec(Suffix v);
 	TwineSpec(AutoSuffix v);
-
-	// Only for the pool-free variants, Leaf and AutoSuffix
-	std::string content_str() const;
 };
 
 struct SmallString {
@@ -289,7 +286,7 @@ struct TwineNode {
 	static constexpr uint32_t extend_hash(uint32_t hash, std::string_view tail) {
 		// Basically DJB2, but we're not doing it with hashlib.h hash64,
 		// so that we get the "content hashing" identity:
-		// hash(suffix(leaf("a"), "b")) == hash(leaf("ab"))
+		// hash(suffix(root("a"), "b")) == hash(root("ab"))
 		for (char c : tail)
 			hash = ((hash << 5) + hash) + static_cast<unsigned char>(c);
 		return hash;
@@ -306,15 +303,15 @@ struct TwineNode {
 	TwineNode &operator=(TwineNode &&other) noexcept;
 	~TwineNode() = default;
 
-	enum class Kind { Dead, Leaf, Suffix };
+	enum class Kind { Dead, Root, Suffix };
 
 	constexpr bool is_dead() const { return prefix_ == DEAD; }
-	constexpr bool is_leaf() const { return prefix_ == NO_PREFIX; }
+	constexpr bool is_root() const { return prefix_ == NO_PREFIX; }
 	constexpr bool is_suffix() const { return prefix_ < DEAD; }
 
 	constexpr Kind kind() const {
 		return prefix_ == DEAD ? Kind::Dead
-			: prefix_ == NO_PREFIX ? Kind::Leaf
+			: prefix_ == NO_PREFIX ? Kind::Root
 			: Kind::Suffix;
 	}
 
@@ -391,6 +388,11 @@ struct TwinePool : HashConsPool<TwinePool, TwineNode, IdString> {
 	// Doesn't infer publicity
 	IdString add(TwineSpec t);
 	IdString add(IdString prefix, std::string_view tail);
+	int next_autoidx();
+	int autoidx() const;
+	void ensure_autoidx(int v);
+	void reset();
+	size_t serial() const;
 	// Infers publicity from first character
 	IdString add(std::string_view s);
 	IdString copy_from(const TwinePool& src, IdString ref);
@@ -404,6 +406,8 @@ struct TwinePool : HashConsPool<TwinePool, TwineNode, IdString> {
 	void check_owned(IdString ref) const;
 
 private:
+	friend struct TwinePoolIo;
+
 	bool owns(IdString ref) const;
 	IdString stamp(IdString ref) const;
 	void append_str(IdString ref, std::string& out) const;
@@ -416,6 +420,14 @@ private:
 	static size_t next_serial();
 	dict<const std::string *, IdString> auto_prefixes;
 	size_t serial_;
+	int autoidx_;
+};
+
+struct TwinePoolIo {
+	static std::vector<IdString> live_refs(const TwinePool &pool);
+	static bool can_place(const TwinePool &pool, IdString at);
+	static IdString place(TwinePool &pool, IdString at, IdString prefix, std::string_view text);
+	static void finish_placement(TwinePool &pool);
 };
 
 YOSYS_NAMESPACE_END

@@ -81,7 +81,6 @@ extern "C" PyObject* PyInit_pyosys();
 
 YOSYS_NAMESPACE_BEGIN
 
-Autoidx autoidx(1);
 int yosys_xtrace = 0;
 bool yosys_write_versions = true;
 const char* yosys_maybe_version() {
@@ -91,7 +90,7 @@ const char* yosys_maybe_version() {
 		return "Yosys";
 }
 
-RTLIL::Design *yosys_design = NULL;
+std::shared_ptr<RTLIL::Design> yosys_design;
 NewCellTypes yosys_celltypes;
 
 #ifdef YOSYS_ENABLE_TCL
@@ -121,16 +120,6 @@ Multithreading::Multithreading() {
 Multithreading::~Multithreading() {
 	log_assert(active_);
 	active_ = false;
-}
-
-void Autoidx::ensure_at_least(int v) {
-	log_assert(!Multithreading::active());
-	value = std::max(value, v);
-}
-
-int Autoidx::operator++(int) {
-	log_assert(!Multithreading::active());
-	return value++;
 }
 
 void memhasher_on()
@@ -271,7 +260,7 @@ void yosys_setup()
 	init_abc_executable_name();
 
 	Pass::init_register();
-	yosys_design = new RTLIL::Design;
+	yosys_design = std::make_shared<RTLIL::Design>();
 	yosys_celltypes.static_cell_types = StaticCellTypes::categories.is_known;
 	log_push();
 }
@@ -291,8 +280,7 @@ void yosys_shutdown()
 
 	Pass::done_register();
 
-	delete yosys_design;
-	yosys_design = NULL;
+	yosys_design.reset();
 
 	logger().clear();
 
@@ -341,7 +329,7 @@ const std::string *create_id_prefix(std::string_view file, int line, std::string
 
 RTLIL::Design *yosys_get_design()
 {
-	return yosys_design;
+	return yosys_design.get();
 }
 
 const char *create_prompt(RTLIL::Design *design, int recursion_counter, bool newline)
@@ -352,7 +340,7 @@ const char *create_prompt(RTLIL::Design *design, int recursion_counter, bool new
 		str += stringf("(%d) ", recursion_counter);
 	str += "yosys";
 	if (!design->selected_active_module.empty())
-		str += stringf(" [%s]", RTLIL::unescape_id(design->twines().str(design->selected_active_module)).c_str());
+		str += stringf(" [%s]", RTLIL::unescape_id(design->twines().str(design->selected_active_module)));
 	if (!design->full_selection()) {
 		if (design->selected_active_module.empty())
 			str += "*";
@@ -397,6 +385,19 @@ void rewrite_filename(std::string &filename)
 	if (filename.compare(0, 2, "~/") == 0)
 		filename = filename.replace(0, 1, getenv("HOME"));
 #endif
+}
+
+RTLIL::Const parse_const_arg(const std::string &arg)
+{
+	if (GetSize(arg) >= 2 && arg.front() == '"' && arg.back() == '"')
+		return RTLIL::Const(arg.substr(1, GetSize(arg)-2));
+
+	RTLIL::SigSpec sig_value;
+	if (!RTLIL::SigSpec::parse(sig_value, nullptr, arg))
+		log_cmd_error("Can't decode value '%s'!\n", arg);
+	RTLIL::Const value = sig_value.as_const();
+	value.tag_bare_integer_const(arg);
+	return value;
 }
 
 #ifdef YOSYS_ENABLE_TCL
@@ -714,7 +715,7 @@ static void handle_label(std::string &command, bool &from_to_active, const std::
 bool run_frontend(std::string filename, std::string command, RTLIL::Design *design, std::string *from_to_label)
 {
 	if (design == nullptr)
-		design = yosys_design;
+		design = yosys_design.get();
 
 	if (command == "auto") {
 	  std::string filename_trim = filename;
@@ -861,7 +862,7 @@ bool run_frontend(std::string filename, std::string command, RTLIL::Design *desi
 void run_pass(std::string command, RTLIL::Design *design)
 {
 	if (design == nullptr)
-		design = yosys_design;
+		design = yosys_design.get();
 
 	log("\n");
 	log_comment("-- Running command `%s' --\n", command);
@@ -872,7 +873,7 @@ void run_pass(std::string command, RTLIL::Design *design)
 void run_backend(std::string filename, std::string command, RTLIL::Design *design)
 {
 	if (design == nullptr)
-		design = yosys_design;
+		design = yosys_design.get();
 
 	if (command == "auto") {
 		if (filename.size() > 2 && filename.compare(filename.size()-2, std::string::npos, ".v") == 0)

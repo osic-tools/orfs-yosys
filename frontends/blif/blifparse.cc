@@ -172,8 +172,7 @@ void parse_blif(RTLIL::Design *design, std::istream &f, IdString dff_name, int a
 			if (!strcmp(cmd, ".model")) {
 				if (module != nullptr)
 					goto error;
-				module = new RTLIL::Module;
-				module->design = design;
+				module = new RTLIL::Module(design);
 				lastcell = nullptr;
 				char *name = strtok(NULL, " \t\r\n");
 				if (name == nullptr)
@@ -182,7 +181,7 @@ void parse_blif(RTLIL::Design *design, std::istream &f, IdString dff_name, int a
 				obj_attributes = &module->attributes;
 				obj_parameters = nullptr;
 				if (design->module(module->name))
-					log_error("Duplicate definition of module %s in line %d!\n", module->name.unescape(), line_count);
+					log_error("Duplicate definition of module %s in line %d!\n", module, line_count);
 				design->add(module);
 				continue;
 			}
@@ -253,7 +252,7 @@ void parse_blif(RTLIL::Design *design, std::istream &f, IdString dff_name, int a
 					if (undef_wire != nullptr)
 						module->rename(undef_wire, stringf("$undef$%d", ++blif_maxnum));
 
-					autoidx.ensure_at_least(blif_maxnum+1);
+					design->twines().ensure_autoidx(blif_maxnum+1);
 					blif_maxnum = 0;
 				}
 
@@ -268,7 +267,7 @@ void parse_blif(RTLIL::Design *design, std::istream &f, IdString dff_name, int a
 			    !strcmp(cmd, ".input_arrival") || !strcmp(cmd, ".default_input_arrival") || !strcmp(cmd, ".output_required") ||
 			    !strcmp(cmd, ".default_output_required") || !strcmp(cmd, ".input_drive") || !strcmp(cmd, ".default_input_drive") ||
 			    !strcmp(cmd, ".max_input_load") || !strcmp(cmd, ".default_max_input_load") || !strcmp(cmd, ".output_load") ||
-			    !strcmp(cmd, ".default_output_load"))
+			    !strcmp(cmd, ".default_output_load") || !strcmp(cmd, ".and_gate_delay"))
 			{
 				log_warning("Blif delay constraints (%s) are not supported.\n", cmd);
 				continue;
@@ -700,7 +699,7 @@ struct BlifFrontend : public Frontend {
 		}
 		extra_args(f, filename, args, argidx);
 
-		parse_blif(design, *f, IdString::Null, autoidx++, true, sop_mode, wideports);
+		parse_blif(design, *f, IdString::Null, design->twines().next_autoidx(), true, sop_mode, wideports);
 	}
 } BlifFrontend;
 

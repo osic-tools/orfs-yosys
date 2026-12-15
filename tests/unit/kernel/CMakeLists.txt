@@ -1,10 +1,12 @@
 yosys_gtest(kernel
 	bitpatternTest.cc
 	cellTypesTest.cc
+	designStateTest.cc
 	flattenPerfTest.cc
 	hashTest.cc
 	ioTest.cc
 	logTest.cc
+	matcherDocTest.cc
 	modindexTest.cc
 	ownedIdTest.cc
 	perfHelpers.h

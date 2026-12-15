@@ -37,22 +37,66 @@ using namespace AST;
 using namespace AST_INTERNAL;
 
 // instantiate global variables (public API)
-namespace AST {
-	bool sv_mode_but_global_and_used_for_literally_one_condition;
-	unsigned long long astnodes = 0;
-	unsigned long long astnode_count() { return astnodes; }
+static std::recursive_mutex ast_mutex;
+static RTLIL::Design *ast_scoped_design = nullptr;
+
+AST::DesignScope::DesignScope(RTLIL::Design *design) : lock(ast_mutex), prev(ast_scoped_design)
+{
+	ast_scoped_design = design;
 }
 
-TwinePool &AST::ast_name_pool()
+AST::DesignScope::~DesignScope() { ast_scoped_design = prev; }
+
+static RTLIL::Design *scoped_design()
 {
-	static TwinePool pool;
-	return pool;
+	log_assert(ast_scoped_design != nullptr);
+	return ast_scoped_design;
+}
+
+int AST::ast_autoidx() { return scoped_design()->twines().next_autoidx(); }
+
+IdString AST::intern_attr_name(std::string_view name) { return scoped_design()->twines().add(name); }
+
+std::string AST::attr_name_str(IdString id) { return scoped_design()->twines().str(id); }
+
+static void visit_attr_names(const AstNode *node, const std::function<void(IdString)> &visit)
+{
+	for (auto &[key, value] : node->attributes) {
+		visit(key);
+		visit_attr_names(value.get(), visit);
+	}
+	for (auto &child : node->children)
+		visit_attr_names(child.get(), visit);
+}
+
+static void remap_attr_names(AstNode *node, TwinePool &dst, const TwinePool &src)
+{
+	std::map<IdString, std::unique_ptr<AstNode>> remapped;
+	for (auto &[key, value] : node->attributes) {
+		remap_attr_names(value.get(), dst, src);
+		remapped[dst.copy_from(src, key)] = std::move(value);
+	}
+	node->attributes = std::move(remapped);
+	for (auto &child : node->children)
+		remap_attr_names(child.get(), dst, src);
+}
+
+void AST::attr_name_roots(RTLIL::Design *design, const std::function<void(IdString)> &root)
+{
+	for (auto module : design->modules())
+		if (auto ast_module = dynamic_cast<AstModule*>(module); ast_module && ast_module->ast)
+			visit_attr_names(ast_module->ast.get(), root);
+	for (auto &node : design->verilog_packages)
+		visit_attr_names(node.get(), root);
+	for (auto &node : design->verilog_globals)
+		visit_attr_names(node.get(), root);
 }
 
 // instantiate global variables (private API)
 namespace AST_INTERNAL {
 	bool flag_nodisplay, flag_dump_ast1, flag_dump_ast2, flag_no_dump_ptr, flag_dump_vlog1, flag_dump_vlog2, flag_dump_rtlil, flag_nolatches, flag_nomeminit;
-	bool flag_nomem2reg, flag_mem2reg, flag_noblackbox, flag_lib, flag_nowb, flag_noopt, flag_icells, flag_pwires, flag_autowire;
+	bool flag_nomem2reg, flag_mem2reg, flag_noblackbox, flag_lib, flag_nowb, flag_noopt, flag_icells, flag_pwires, flag_autowire, flag_sv;
+	int flag_unroll_limit;
 	AstNode *current_ast, *current_ast_mod;
 	std::map<std::string, AstNode*> current_scope;
 	const dict<RTLIL::SigBit, RTLIL::SigBit> *genRTLIL_subst_ptr = NULL;
@@ -208,10 +252,7 @@ bool AstNode::get_bool_attribute(RTLIL::IdString id)
 // (the optional child arguments make it easier to create AST trees)
 AstNode::AstNode(AstSrcLocType loc, AstNodeType type, std::unique_ptr<AstNode> child1, std::unique_ptr<AstNode> child2, std::unique_ptr<AstNode> child3, std::unique_ptr<AstNode> child4)
 {
-	static unsigned int hashidx_count = 123456789;
-	hashidx_count = mkhash_xorshift(hashidx_count);
-	hashidx_ = hashidx_count;
-	astnodes++;
+	hashidx_ = ast_scoped_design ? ast_scoped_design->next_hashidx() : LARGE_HASHIDX_COLLIDER;
 
 	this->type = type;
 	location = loc;
@@ -317,7 +358,6 @@ void AstNode::delete_children()
 // AstNode destructor
 AstNode::~AstNode()
 {
-	astnodes--;
 	delete_children();
 }
 
@@ -944,7 +984,7 @@ std::unique_ptr<AstNode> AstNode::mktemp_logic(AstSrcLocType loc, const std::str
 {
 	auto wire_owned = std::make_unique<AstNode>(loc, AST_WIRE, std::make_unique<AstNode>(loc, AST_RANGE, mkconst_int(loc, range_left, true), mkconst_int(loc, range_right, true)));
 	auto* wire = wire_owned.get();
-	wire->str = stringf("%s%s:%d$%d", name, RTLIL::encode_filename(*location.begin.filename), location.begin.line, autoidx++);
+	wire->str = stringf("%s%s:%d$%d", name, RTLIL::encode_filename(*location.begin.filename), location.begin.line, ast_autoidx());
 	if (nosync)
 		wire->set_attribute(ID::nosync, AstNode::mkconst_int(loc, 1, false));
 	wire->is_signed = is_signed;
@@ -999,7 +1039,12 @@ RTLIL::Const AstNode::asAttrConst() const
 {
 	log_assert(type == AST_CONSTANT);
 
-	return is_string ? RTLIL::Const(str) : RTLIL::Const(bits);
+	if (is_string)
+		return RTLIL::Const(str);
+	RTLIL::Const val(bits);
+	if (is_signed)
+		val.flags |= RTLIL::CONST_FLAG_SIGNED;
+	return val;
 }
 
 RTLIL::Const AstNode::asParaConst() const
@@ -1125,7 +1170,7 @@ static IdString build_hier_content(TwinePool &pool, std::string_view content)
 {
 	size_t dot = content.rfind('.');
 	if (dot == std::string_view::npos)
-		return pool.add(TwineSpec::Leaf{std::string{content}}).tag(true);
+		return pool.add(TwineSpec::Root{std::string{content}}).tag(true);
 	IdString prefix = build_hier_content(pool, content.substr(0, dot));
 	return pool.add(TwineSpec::Suffix{prefix, std::string{content.substr(dot)}});
 }
@@ -1174,9 +1219,8 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 		log("Generating RTLIL representation for module `%s'.\n", ast->str);
 	}
 
-	AstModule *module = new AstModule;
+	AstModule *module = new AstModule(design);
 	current_module = module;
-	module->design = design;
 
 	module->ast = nullptr;
 	module->name = design->twines().add(ast->str);
@@ -1319,7 +1363,7 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 			log_assert((bool)attr.second.get());
 			if (attr.second->type != AST_CONSTANT)
 				ast->input_error("Attribute `%s' with non-constant value!\n", attr_name_str(attr.first));
-			module->attributes[design->twines().add(attr_name_str(attr.first))] = attr.second->asAttrConst();
+			module->attributes[attr.first] = attr.second->asAttrConst();
 		}
 		for (size_t i = 0; i < ast->children.size(); i++) {
 			const auto& node = ast->children[i];
@@ -1347,7 +1391,7 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 		for (auto &attr : ast->attributes) {
 			if (attr.second->type != AST_CONSTANT)
 				continue;
-			module->attributes[design->twines().add(attr_name_str(attr.first))] = attr.second->asAttrConst();
+			module->attributes[attr.first] = attr.second->asAttrConst();
 		}
 		for (const auto& node : ast->children)
 			if (node->type == AST_PARAMETER)
@@ -1368,6 +1412,7 @@ static RTLIL::Module *process_module(RTLIL::Design *design, AstNode *ast, bool d
 	module->icells = flag_icells;
 	module->pwires = flag_pwires;
 	module->autowire = flag_autowire;
+	module->sv = flag_sv;
 	module->fixup_ports();
 
 	if (flag_dump_rtlil) {
@@ -1387,13 +1432,11 @@ AST_INTERNAL::process_and_replace_module(RTLIL::Design *design,
                                          std::unique_ptr<AstNode> original_ast)
 {
 	// The old module will be deleted. Rename and mark for deletion, using
-	// a static counter to make sure we get a unique name.
-	static unsigned counter;
+	// autoidx to make sure we get a unique name.
 	std::ostringstream new_name;
 	new_name << old_module->name.str()
 		 << "_before_process_and_replace_module_"
-		 << counter;
-	++counter;
+		 << ast_autoidx();
 
 	design->rename(old_module, new_name.str());
 	old_module->set_bool_attribute(ID::to_delete);
@@ -1436,7 +1479,7 @@ static void rename_in_package_stmts(AstNode *pkg)
 
 // create AstModule instances for all modules in the AST tree and add them to 'design'
 void AST::process(RTLIL::Design *design, AstNode *ast, bool nodisplay, bool dump_ast1, bool dump_ast2, bool no_dump_ptr, bool dump_vlog1, bool dump_vlog2, bool dump_rtlil,
-		bool nolatches, bool nomeminit, bool nomem2reg, bool mem2reg, bool noblackbox, bool lib, bool nowb, bool noopt, bool icells, bool pwires, bool nooverwrite, bool overwrite, bool defer, bool autowire)
+		bool nolatches, bool nomeminit, bool nomem2reg, bool mem2reg, bool noblackbox, bool lib, bool nowb, bool noopt, bool icells, bool pwires, bool nooverwrite, bool overwrite, bool defer, bool autowire, bool sv, int unroll_limit)
 {
 	current_ast = ast;
 	current_ast_mod = nullptr;
@@ -1458,6 +1501,8 @@ void AST::process(RTLIL::Design *design, AstNode *ast, bool nodisplay, bool dump
 	flag_icells = icells;
 	flag_pwires = pwires;
 	flag_autowire = autowire;
+	flag_sv = sv;
+	flag_unroll_limit = unroll_limit;
 
 	ast->fixup_hierarchy_flags(true);
 
@@ -1510,12 +1555,12 @@ void AST::process(RTLIL::Design *design, AstNode *ast, bool nodisplay, bool dump
 					log_file_error(child->location.to_loc(), "Re-definition of module `%s'!\n", child->str);
 				} else if (nooverwrite) {
 					log("Ignoring re-definition of module `%s' at %s.\n",
-							child->str.c_str(), child->loc_string().c_str());
+							child->str, child->loc_string());
 					continue;
 				} else {
 					log("Replacing existing%s module `%s' at %s.\n",
 							existing_mod->get_bool_attribute(ID::blackbox) ? " blackbox" : "",
-							child->str.c_str(), child->loc_string().c_str());
+							child->str, child->loc_string());
 					design->remove(existing_mod);
 				}
 			}
@@ -1620,6 +1665,7 @@ void AST::explode_interface_port(AstNode *module_ast, RTLIL::Module * intfmodule
 // that it should be reprocessed once the specified module has been elaborated.
 bool AstModule::reprocess_if_necessary(RTLIL::Design *design)
 {
+	DesignScope design_scope(design);
 	for (const RTLIL::Cell *cell : cells())
 	{
 		std::string modname = cell->get_string_attribute(ID::reprocess_after);
@@ -1642,6 +1688,7 @@ bool AstModule::reprocess_if_necessary(RTLIL::Design *design)
 // from AST. The interface members are copied into the AST module with the prefix of the interface.
 void AstModule::expand_interfaces(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Module*> &local_interfaces)
 {
+	DesignScope design_scope(design);
 	loadconfig();
 
 	auto new_ast = ast->clone();
@@ -1715,6 +1762,7 @@ void AstModule::expand_interfaces(RTLIL::Design *design, const dict<RTLIL::IdStr
 // This method is used to explode the interface when the interface is a port of the module (not instantiated inside)
 RTLIL::IdString AstModule::derive(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Const> &parameters, const dict<RTLIL::IdString, RTLIL::Module*> &interfaces, const dict<RTLIL::IdString, RTLIL::IdString> &modports, bool /*mayfail*/)
 {
+	DesignScope design_scope(design);
 	std::unique_ptr<AstNode> new_ast = NULL;
 	std::string modname = derive_common(design, parameters, &new_ast);
 
@@ -1784,7 +1832,7 @@ RTLIL::IdString AstModule::derive(RTLIL::Design *design, const dict<RTLIL::IdStr
 				new_subcell->set_bool_attribute(ID::is_interface);
 			}
 			else {
-				log_error("No port with matching name found (%s) in %s. Stopping\n", mod->twines().str(intf.first).c_str(), modname);
+				log_error("No port with matching name found (%s) in %s. Stopping\n", mod->twines().str(intf.first), modname);
 			}
 		}
 
@@ -1804,6 +1852,7 @@ RTLIL::IdString AstModule::derive(RTLIL::Design *design, const dict<RTLIL::IdStr
 // create a new parametric module (when needed) and return the name of the generated module - without support for interfaces
 RTLIL::IdString AstModule::derive(RTLIL::Design *design, const dict<RTLIL::IdString, RTLIL::Const> &parameters, bool /*mayfail*/)
 {
+	DesignScope design_scope(design);
 	bool quiet = lib || attributes.count(ID::blackbox) || attributes.count(ID::whitebox);
 
 	std::unique_ptr<AstNode> new_ast = NULL;
@@ -1950,8 +1999,7 @@ std::string AstModule::derive_common(RTLIL::Design *design, const dict<RTLIL::Id
 
 RTLIL::Module *AstModule::clone() const
 {
-	AstModule *new_mod = new AstModule;
-	new_mod->design = design;
+	AstModule *new_mod = new AstModule(design);
 	new_mod->name = name;
 	cloneInto(new_mod);
 	copy_config_into(new_mod);
@@ -1966,8 +2014,7 @@ RTLIL::Module *AstModule::clone(RTLIL::Design *dst) const
 
 RTLIL::Module *AstModule::clone(RTLIL::Design *dst, IdString target_name) const
 {
-	AstModule *new_mod = new AstModule;
-	new_mod->design = dst;
+	AstModule *new_mod = new AstModule(dst);
 	new_mod->name = target_name;
 	cloneInto(new_mod);
 	dst->add(new_mod);
@@ -1978,7 +2025,10 @@ RTLIL::Module *AstModule::clone(RTLIL::Design *dst, IdString target_name) const
 
 void AstModule::copy_config_into(AstModule *new_mod) const
 {
+	DesignScope design_scope(new_mod->design);
 	new_mod->ast = ast->clone();
+	if (new_mod->design != design)
+		remap_attr_names(new_mod->ast.get(), new_mod->design->twines(), design->twines());
 	new_mod->nolatches = nolatches;
 	new_mod->nomeminit = nomeminit;
 	new_mod->nomem2reg = nomem2reg;
@@ -1990,6 +2040,7 @@ void AstModule::copy_config_into(AstModule *new_mod) const
 	new_mod->icells = icells;
 	new_mod->pwires = pwires;
 	new_mod->autowire = autowire;
+	new_mod->sv = sv;
 }
 
 void AstModule::loadconfig() const
@@ -2010,6 +2061,7 @@ void AstModule::loadconfig() const
 	flag_icells = icells;
 	flag_pwires = pwires;
 	flag_autowire = autowire;
+	flag_sv = sv;
 }
 
 void AstNode::formatted_input_error(std::string_view format, std::string str) const

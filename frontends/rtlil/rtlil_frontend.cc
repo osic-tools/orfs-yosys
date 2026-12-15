@@ -54,12 +54,13 @@ struct RTLILFrontendWorker {
 	std::vector<IdString> twine_parser_holds;
 
 	struct TwineDesc {
-		enum Kind { Leaf, Suffix } kind;
+		enum Kind { Root, Suffix } kind;
 		std::string text;
 		size_t parent = 0;
 		bool materializing = false;
 	};
 	dict<size_t, TwineDesc> twine_descs;
+	bool twine_exact = false;
 
 
 
@@ -343,7 +344,7 @@ struct RTLILFrontendWorker {
 			error("No wires found for legalization");
 		int hash = hash_ops<RTLIL::IdString>::hash(id).yield();
 		RTLIL::Wire *wire = current_module->wire_at(abs(hash % wires_size));
-		log("Legalizing wire `%s' to `%s'.\n", PooledName(current_module->design, id).unescape(), wire->name.unescape());
+		log("Legalizing wire `%s' to `%s'.\n", PooledName(current_module->design, id).unescape(), wire);
 		return wire;
 	}
 
@@ -442,20 +443,20 @@ struct RTLILFrontendWorker {
 		if (design->has(module_name)) {
 			RTLIL::Module *existing_mod = design->module(module_name);
 			if (!flag_overwrite && (flag_lib || (attrbuf.count(ID::blackbox) && attrbuf.at(ID::blackbox).as_bool()))) {
-				log("Ignoring blackbox re-definition of module %s.\n", design->twines().str(module_name).c_str());
+				log("Ignoring blackbox re-definition of module %s.\n", design->twines().str(module_name));
 				delete_current_module = true;
 			} else if (!flag_nooverwrite && !flag_overwrite && !existing_mod->get_bool_attribute(ID::blackbox)) {
 				error("RTLIL error: redefinition of module %s.", design->twines().str(module_name).c_str());
 			} else if (flag_nooverwrite) {
-				log("Ignoring re-definition of module %s.\n", design->twines().str(module_name).c_str());
+				log("Ignoring re-definition of module %s.\n", design->twines().str(module_name));
 				delete_current_module = true;
 			} else {
-				log("Replacing existing%s module %s.\n", existing_mod->get_bool_attribute(ID::blackbox) ? " blackbox" : "", design->twines().str(module_name).c_str());
+				log("Replacing existing%s module %s.\n", existing_mod->get_bool_attribute(ID::blackbox) ? " blackbox" : "", design->twines().str(module_name));
 				design->remove(existing_mod);
 			}
 		}
 
-		current_module = new RTLIL::Module;
+		current_module = new RTLIL::Module(design);
 		current_module->name = std::move(module_name);
 		current_module->attributes = std::move(attrbuf);
 		if (!delete_current_module)
@@ -523,13 +524,45 @@ struct RTLILFrontendWorker {
 				continue;
 			const TwineDesc &desc = twine_descs.at(id);
 			IdString found;
-			if (desc.kind == TwineDesc::Leaf)
-				found = design->twines().find(TwineSpec{TwineSpec::Leaf{desc.text}});
+			if (desc.kind == TwineDesc::Root)
+				found = design->twines().find(TwineSpec{TwineSpec::Root{desc.text}});
 			else
 				found = design->twines().find(TwineSpec{TwineSpec::Suffix{
 						IdString(desc.parent), desc.text}});
 			if (found == IdString::Null || found.untag().raw() != id)
 				return false;
+		}
+		return true;
+	}
+
+	std::optional<std::string> file_twine_text(size_t id)
+	{
+		if (id < STATIC_TWINE_END)
+			return design->twines().unescaped_str(IdString(id));
+		auto it = twine_descs.find(id);
+		if (it == twine_descs.end())
+			return std::nullopt;
+		const TwineDesc &desc = it->second;
+		std::optional<std::string> text = desc.kind == TwineDesc::Root ? std::string() : file_twine_text(desc.parent);
+		if (text)
+			*text += desc.text;
+		return text;
+	}
+
+	bool can_place_exactly(const std::vector<size_t> &ordered_ids)
+	{
+		dict<uint32_t, std::vector<size_t>> by_hash;
+		for (size_t id : ordered_ids) {
+			std::optional<std::string> text = file_twine_text(id);
+			if (!TwinePoolIo::can_place(design->twines(), IdString(id)) || !text)
+				return false;
+			if (design->twines().find(TwineSpec{TwineSpec::Root{*text}}) != IdString::Null)
+				return false;
+			std::vector<size_t> &same_hash = by_hash[TwineNode::extend_hash(0, *text)];
+			for (size_t other_id : same_hash)
+				if (file_twine_text(other_id) == text)
+					return false;
+			same_hash.push_back(id);
 		}
 		return true;
 	}
@@ -554,17 +587,14 @@ struct RTLILFrontendWorker {
 		if (desc.materializing)
 			error("Cyclic twine reference @%zu at line %d", id, line_num);
 		desc.materializing = true;
+		IdString prefix = desc.kind == TwineDesc::Suffix ? materialize_file_twine(desc.parent) : IdString();
 		IdString ref;
-		switch (desc.kind) {
-		case TwineDesc::Leaf:
-			ref = design->twines().add(TwineSpec::Leaf{desc.text});
-			break;
-		case TwineDesc::Suffix:
-			ref = design->twines().add(TwineSpec::Suffix{
-					materialize_file_twine(desc.parent),
-					desc.text});
-			break;
-		}
+		if (twine_exact)
+			ref = TwinePoolIo::place(design->twines(), IdString(id), prefix, desc.text);
+		else if (desc.kind == TwineDesc::Root)
+			ref = design->twines().add(TwineSpec::Root{desc.text});
+		else
+			ref = design->twines().add(TwineSpec::Suffix{prefix, desc.text});
 		desc.materializing = false;
 		twine_remap[id] = ref;
 		return ref;
@@ -604,10 +634,10 @@ struct RTLILFrontendWorker {
 		while (true) {
 			if (try_parse_keyword("end"))
 				break;
-			if (try_parse_keyword("leaf")) {
+			if (try_parse_keyword("root")) {
 				size_t file_id = parse_integer();
 				TwineDesc &desc = twine_descs[file_id];
-				desc.kind = TwineDesc::Leaf;
+				desc.kind = TwineDesc::Root;
 				desc.text = parse_string();
 				expect_eol();
 				continue;
@@ -621,7 +651,7 @@ struct RTLILFrontendWorker {
 				expect_eol();
 				continue;
 			}
-			error("Expected `leaf` or `suffix` inside twines block, got `%s'.",
+			error("Expected `root` or `suffix` inside twines block, got `%s'.",
 					error_token());
 		}
 		std::vector<size_t> ordered_ids;
@@ -639,10 +669,26 @@ struct RTLILFrontendWorker {
 					dynamic_ids.push_back(id);
 			}
 			ordered_ids.swap(dynamic_ids);
+			twine_exact = can_place_exactly(ordered_ids);
 		}
 		for (size_t id : ordered_ids)
 			materialize_file_twine(id);
+		if (twine_exact)
+			TwinePoolIo::finish_placement(design->twines());
+		twine_exact = false;
 		twine_descs.clear();
+		expect_eol();
+	}
+
+	void parse_metadata()
+	{
+		expect_eol();
+		while (!try_parse_keyword("end")) {
+			if (try_parse_keyword("twines"))
+				parse_twines();
+			else
+				error("Unexpected section `%s' in metadata block.", error_token());
+		}
 		expect_eol();
 	}
 
@@ -675,13 +721,13 @@ struct RTLILFrontendWorker {
 				IdString wire_name = *name;
 				if (current_module->wire(wire_name) != nullptr) {
 					if (flag_legalize) {
-						log("Legalizing redefinition of wire %s.\n", design->twines().str(wire_name).c_str());
+						log("Legalizing redefinition of wire %s.\n", design->twines().str(wire_name));
 						pool<RTLIL::Wire*> wires = {current_module->wire(wire_name)};
 						current_module->remove(wires);
 					} else
 						error("RTLIL error: redefinition of wire %s.", design->twines().str(wire_name).c_str());
 				}
-				wire = current_module->addWire(wire_name);
+				wire = current_module->addWire(wire_name, width);
 				break;
 			}
 			if (try_parse_keyword("width")){
@@ -717,7 +763,6 @@ struct RTLILFrontendWorker {
 		}
 
 		wire->attributes = std::move(attrbuf);
-		wire->width = width;
 		wire->upto = upto;
 		wire->start_offset = start_offset;
 		wire->is_signed = is_signed;
@@ -729,7 +774,7 @@ struct RTLILFrontendWorker {
 
 	void parse_memory()
 	{
-		RTLIL::Memory *memory = new RTLIL::Memory;
+		RTLIL::Memory *memory = new RTLIL::Memory(current_module);
 		memory->attributes = std::move(attrbuf);
 
 		int width = 1;
@@ -743,7 +788,7 @@ struct RTLILFrontendWorker {
 				mem_name = *name;
 				if (current_module->memories.count(mem_name) != 0) {
 					if (flag_legalize) {
-						log("Legalizing redefinition of memory %s.\n", design->twines().str(mem_name).c_str());
+						log("Legalizing redefinition of memory %s.\n", design->twines().str(mem_name));
 						current_module->remove(current_module->memories.at(mem_name));
 					} else
 						error("RTLIL error: redefinition of memory %s.", design->twines().str(mem_name).c_str());
@@ -809,7 +854,7 @@ struct RTLILFrontendWorker {
 					cell_name_ref = design->twines().add(new_name_str);
 					++suffix;
 				} while (current_module->cell(cell_name_ref) != nullptr);
-				log("Legalizing redefinition of cell %s by renaming to %s.\n", base.c_str(), new_name_str.c_str());
+				log("Legalizing redefinition of cell %s by renaming to %s.\n", base, new_name_str);
 			} else
 				error("RTLIL error: redefinition of cell %s.", design->twines().str(cell_name_ref).c_str());
 		}
@@ -843,7 +888,7 @@ struct RTLILFrontendWorker {
 				IdString port_name = parse_twine();
 				if (cell->hasPort(port_name)) {
 					if (flag_legalize)
-						log("Legalizing redefinition of cell port %s.\n", design->twines().str(port_name).c_str());
+						log("Legalizing redefinition of cell port %s.\n", design->twines().str(port_name));
 					else
 						error("RTLIL error: redefinition of cell port %s.", design->twines().str(port_name).c_str());
 				}
@@ -949,7 +994,7 @@ struct RTLILFrontendWorker {
 
 		if (current_module->processes.count(proc_name) != 0) {
 			if (flag_legalize) {
-				log("Legalizing redefinition of process %s.\n", design->twines().str(proc_name).c_str());
+				log("Legalizing redefinition of process %s.\n", design->twines().str(proc_name));
 				current_module->remove(current_module->processes.at(proc_name));
 			} else
 				error("RTLIL error: redefinition of process %s.", design->twines().str(proc_name).c_str());
@@ -1041,12 +1086,12 @@ struct RTLILFrontendWorker {
 				continue;
 			}
 			if (try_parse_keyword("autoidx")) {
-				autoidx = std::max<int>(autoidx, parse_integer());
+				design->twines().ensure_autoidx(parse_integer());
 				expect_eol();
 				continue;
 			}
-			if (try_parse_keyword("twines")) {
-				parse_twines();
+			if (try_parse_keyword("metadata")) {
+				parse_metadata();
 				continue;
 			}
 			error("Unexpected token: %s", error_token());

@@ -114,7 +114,7 @@ void generate(RTLIL::Design *design, const std::vector<std::string> &celltypes, 
 					log("  port %d: %s [%d:0] %s\n", d.index, d.input ? d.output ? "inout" : "input" : "output", portwidths[d.portname]-1, RTLIL::unescape_id(d.portname));
 					goto found_matching_decl;
 				}
-			log_error("Can't match port %s.\n", RTLIL::unescape_id(portname).c_str());
+			log_error("Can't match port %s.\n", RTLIL::unescape_id(portname));
 		found_matching_decl:;
 			portnames.erase(portname);
 		}
@@ -278,7 +278,7 @@ struct IFExpander
 			IdString signal_name2_ref = AST::intern_hier_name(&design, signal_name2);
 			if(module.wire(signal_name2_ref) == nullptr) {
 				log_error("Could not find signal '%s' in '%s'\n",
-					  signal_name2.c_str(), module.name.unescape());
+					  signal_name2, module.name.unescape());
 			}
 			else {
 				RTLIL::Wire *wire_in_parent = module.wire(signal_name2_ref);
@@ -393,7 +393,7 @@ RTLIL::Module *get_module(RTLIL::Design                  &design,
 	if (cell_type[0] == '$') {
 		if (check && !yosys_celltypes.cell_known(cell.type))
 			log_error("Cell type `%s' referenced in module `%s' in cell `%s' is neither a known internal cell type nor part of the design.\n",
-			          cell_type.c_str(), parent.name, cell.name);
+			          cell_type, parent.name, cell.name);
 		return nullptr;
 	}
 
@@ -414,7 +414,7 @@ RTLIL::Module *get_module(RTLIL::Design                  &design,
 			RTLIL::Module *mod = design.module(cell.type);
 			if (!mod)
 				log_error("File `%s' from libdir does not declare module `%s'.\n",
-				          filename.c_str(), cell_type.c_str());
+				          filename, cell_type);
 			return mod;
 		}
 	}
@@ -422,7 +422,7 @@ RTLIL::Module *get_module(RTLIL::Design                  &design,
 	// We couldn't find the module anywhere. Complain if check is set.
 	if (check)
 		log_error("Module `%s' referenced in module `%s' in cell `%s' is not part of the design.\n",
-		          cell_type.c_str(), parent.name.str().data(), cell.name);
+		          cell_type, parent.name.str().data(), cell.name);
 
 	return nullptr;
 }
@@ -656,7 +656,9 @@ bool expand_module(RTLIL::Design *design, RTLIL::Module *module, bool flag_check
 	return did_something;
 }
 
-void hierarchy_worker(RTLIL::Design *design, std::set<RTLIL::Module*> &used, RTLIL::Module *mod, int indent)
+using ModuleSet = std::set<RTLIL::Module*, RTLIL::IdString::compare_ptr_by_name<RTLIL::Module>>;
+
+void hierarchy_worker(RTLIL::Design *design, ModuleSet &used, RTLIL::Module *mod, int indent)
 {
 	if (used.count(mod) > 0)
 		return;
@@ -680,7 +682,7 @@ void hierarchy_worker(RTLIL::Design *design, std::set<RTLIL::Module*> &used, RTL
 
 void hierarchy_clean(RTLIL::Design *design, RTLIL::Module *top, bool purge_lib)
 {
-	std::set<RTLIL::Module*> used;
+	ModuleSet used;
 	hierarchy_worker(design, used, top, 0);
 
 	std::vector<RTLIL::Module*> del_modules;
@@ -804,6 +806,14 @@ RTLIL::Wire *find_implicit_port_wire(Module *module, Cell *cell, const std::stri
 	if (ref != IdString::Null)
 		return module->wire(ref);
 	return nullptr;
+}
+
+dict<RTLIL::IdString, RTLIL::Const> parse_chparams(RTLIL::Design *design, const std::map<std::string, std::string> &parameters)
+{
+	dict<RTLIL::IdString, RTLIL::Const> top_parameters;
+	for (auto &[name, value_str] : parameters)
+		top_parameters[design->twines().add(RTLIL::escape_id(name))] = parse_const_arg(value_str);
+	return top_parameters;
 }
 
 struct HierarchyPass : public Pass {
@@ -1035,16 +1045,8 @@ struct HierarchyPass : public Pass {
 			RTLIL::Module *abstract_mod = design->module(abstract_id);
 
 			dict<RTLIL::IdString, RTLIL::Const> top_parameters;
-			if ((top_mod == nullptr && abstract_mod) || top_mod != nullptr) {
-				for (auto &para : parameters) {
-					SigSpec sig_value;
-					if (!RTLIL::SigSpec::parse(sig_value, NULL, para.second))
-						log_cmd_error("Can't decode value '%s'!\n", para.second);
-					RTLIL::Const c = sig_value.as_const();
-					c.tag_bare_integer_const(para.second);
-					top_parameters[design->twines().add(RTLIL::escape_id(para.first))] = c;
-				}
-			}
+			if ((top_mod == nullptr && abstract_mod) || top_mod != nullptr)
+				top_parameters = parse_chparams(design, parameters);
 
 			if (top_mod == nullptr && abstract_mod)
 				top_mod = design->module(abstract_mod->derive(design, top_parameters));
@@ -1065,24 +1067,21 @@ struct HierarchyPass : public Pass {
 
 		bool verific_mod = false;
 #ifdef YOSYS_ENABLE_VERIFIC
-		verific_mod = verific_import_pending;
+		if (auto verific_session = VerificSession::deferred_end(design)) {
+			verific_mod = verific_import_pending;
+			if (verific_mod) {
+				if (top_mod == nullptr && !load_top_mod.empty()) {
+					load_top_mod = verific_import(design, parameters, load_top_mod);
+					top_mod = design->module(RTLIL::escape_id(load_top_mod));
+				} else {
+					verific_import(design, parameters);
+				}
+			}
+		}
 #endif
 
-		if (top_mod == nullptr && !load_top_mod.empty()) {
-#ifdef YOSYS_ENABLE_VERIFIC
-			if (verific_import_pending) {
-				load_top_mod = verific_import(design, parameters, load_top_mod);
-				top_mod = design->module(RTLIL::escape_id(load_top_mod));
-			}
-#endif
-			if (top_mod == NULL)
-				log_cmd_error("Module `%s' not found!\n", load_top_mod);
-		} else {
-#ifdef YOSYS_ENABLE_VERIFIC
-			if (verific_import_pending)
-				verific_import(design, parameters);
-#endif
-		}
+		if (top_mod == nullptr && !load_top_mod.empty())
+			log_cmd_error("Module `%s' not found!\n", load_top_mod);
 
 		if (generate_mode) {
 			generate(design, generate_cells, generate_ports);
@@ -1126,16 +1125,7 @@ struct HierarchyPass : public Pass {
 		if (top_mod != nullptr && top_mod->name.begins_with("$abstract")) {
 			IdString top_name = design->twines().add(top_mod->name.str().substr(strlen("$abstract")));
 
-			dict<RTLIL::IdString, RTLIL::Const> top_parameters;
-			for (auto &para : parameters) {
-				SigSpec sig_value;
-				if (!RTLIL::SigSpec::parse(sig_value, NULL, para.second))
-					log_cmd_error("Can't decode value '%s'!\n", para.second);
-				RTLIL::Const c = sig_value.as_const();
-				c.tag_bare_integer_const(para.second);
-				top_parameters[design->twines().add(RTLIL::escape_id(para.first))] = c;
-			}
-
+			dict<RTLIL::IdString, RTLIL::Const> top_parameters = parse_chparams(design, parameters);
 			top_mod = design->module(top_mod->derive(design, top_parameters));
 
 			IdString top_name_ref = top_name;
@@ -1166,7 +1156,7 @@ struct HierarchyPass : public Pass {
 		{
 			did_something = false;
 
-			std::set<RTLIL::Module*> used_modules;
+			ModuleSet used_modules;
 			if (top_mod != NULL) {
 				log_header(design, "Analyzing design hierarchy..\n");
 				hierarchy_worker(design, used_modules, top_mod, 0);
@@ -1333,7 +1323,7 @@ struct HierarchyPass : public Pass {
 						defaults_db[module->name][wire->name] = wire->attributes.at(ID::defaultvalue);
 		}
 		// Process SV implicit wildcard port connections
-		std::set<Module*> blackbox_derivatives;
+		ModuleSet blackbox_derivatives;
 		std::vector<Module*> design_modules = design->modules();
 		for (auto module : design_modules)
 		{
