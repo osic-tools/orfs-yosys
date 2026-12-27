@@ -238,7 +238,7 @@ struct MemoryDffWorker
 	FfMergeHelper merger;
 	bool flag_no_rw_check;
 
-	MemoryDffWorker(Module *module, bool flag_no_rw_check) : module(module), modwalker(module->design, module), flag_no_rw_check(flag_no_rw_check)
+	MemoryDffWorker(Module *module, bool flag_no_rw_check) : module(module), modwalker(module), flag_no_rw_check(flag_no_rw_check)
 	{
 		initvals.set(&modwalker.sigmap, module);
 		merger.set(&initvals, module);
@@ -399,9 +399,9 @@ struct MemoryDffWorker
 		}
 
 		// Check for no_rw_check
-		bool no_rw_check = flag_no_rw_check || mem.get_bool_attribute(ID::no_rw_check);
-		for (auto attr: {ID::ram_block, ID::rom_block, ID::ram_style, ID::rom_style, ID::ramstyle, ID::romstyle, ID::syn_ramstyle, ID::syn_romstyle}) {
-			if (mem.get_string_attribute(attr) == "no_rw_check") {
+		bool no_rw_check = flag_no_rw_check || mem.attributes.get_bool(ID::no_rw_check);
+		for (auto attr : std::initializer_list<RTLIL::ConstantPlainAttributeName>{ID::ram_block, ID::rom_block, ID::ram_style, ID::rom_style, ID::ramstyle, ID::romstyle, ID::syn_ramstyle, ID::syn_romstyle}) {
+			if (mem.attributes.get_string(attr) == "no_rw_check") {
 				no_rw_check = true;
 			}
 		}

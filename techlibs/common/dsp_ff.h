@@ -71,6 +71,16 @@ inline bool dsp_is_extension_of(const SigSpec &sig, const SigSpec &low)
 	return high == SigSpec(low[GetSize(low)-1], GetSize(high)) || high == SigSpec(State::S0, GetSize(high));
 }
 
+inline bool dsp_ff_reads_elsewhere(const MatchPatternBase &pm, Cell *ff, int offset, const SigSpec &sig)
+{
+	SigSpec other = pm.port(ff, ID::D);
+	other.remove(offset, GetSize(sig));
+	for (auto &conn : ff->connections())
+		if (conn.first != ID::D)
+			other.append(pm.port(ff, conn.first));
+	return !other.extract(sig).empty();
+}
+
 struct DspFf
 {
 	Cell *cell = nullptr;
@@ -129,7 +139,7 @@ struct DspFfIndex
 			if (!c.wire)
 				return found;
 			// Abandon matches when 'Q' has the keep attribute set
-			if (c.wire->get_bool_attribute(ID::keep))
+			if (c.wire->attributes.get_bool(ID::keep))
 				return found;
 			// Abandon matches when 'Q' has a non-zero init attribute set
 			// (not supported by the DSP)
@@ -181,13 +191,15 @@ struct DspFfIndex
 		DspFf found = {};
 		for (auto c : argD.chunks())
 			// Abandon matches when 'D' has the keep attribute set
-			if (c.wire->get_bool_attribute(ID::keep))
+			if (c.wire->attributes.get_bool(ID::keep))
 				return found;
 		for (auto &[ff, offset] : pm.candidates(by_d.find(argD[0]))) {
 			// Check that the rest of argD is present
 			if (GetSize(pm.port(ff, ID::D)) < offset + GetSize(argD))
 				continue;
 			if (pm.port(ff, ID::D).extract(offset, GetSize(argD)) != argD)
+				continue;
+			if (dsp_ff_reads_elsewhere(pm, ff, offset, argD))
 				continue;
 			if (clock != SigBit() && pm.port(ff, ID::CLK)[0] != clock)
 				continue;
